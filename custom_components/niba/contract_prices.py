@@ -1,4 +1,4 @@
-"""Read the verified Niba Tres contract table without relying on line positions.
+"""Read Niba Tres and Zen OCU contract tables.
 
 This extracts reference prices only. It does not establish contract validity,
 current taxes, or support for other plans or document layouts.
@@ -19,11 +19,25 @@ def read_contract_table(text):
     parts = text.split('tus precios')
     if len(parts) != 2:
         raise ContractTableError('tabla_no_unica')
-    table = re.split(r'a estos precios', parts[1], maxsplit=1)[0]
+    table = re.split(r'a estos precios|a esto anadiremos', parts[1], maxsplit=1)[0]
     if not re.search(r'potencia\s*\(\s*€/kw\s+dia\s*\)', table) or not re.search(r'energia\s*\(\s*€/kwh\s*\)', table):
         raise ContractTableError('unidades_no_reconocidas')
     heading = re.compile(r'\b(potencia|energia)\s+(punta|llano|valle)\s*\(p([123])\)')
     matches = list(heading.finditer(table))
+    if re.search(r'\bniba zen ocu\b', text) and [m.groups() for m in matches] == [
+        ('potencia', 'punta', '1'), ('potencia', 'valle', '2')
+    ]:
+        # Two columns: the single energy rate follows the P1 power rate.
+        first = table[matches[0].end():matches[1].start()]
+        second = table[matches[1].end():]
+        price = r'(?<![\w.,+-])(\d+[.,]\d+)(?![\w.,])'
+        pair = re.search(price + r'\s+energia\s+' + price + r'\s*$', first)
+        p2 = re.search(price + r'\s*[i¡!]?\s*$', second)
+        if not pair or not p2 or len(re.findall(r'\d+[.,]\d+', table)) != 3:
+            raise ContractTableError('precio_ausente_o_ambiguo')
+        peak, energy, valley = (n.replace(',', '.') for n in (*pair.groups(), p2[1]))
+        return {'potencia_punta': peak, 'potencia_valle': valley,
+                **{'energia_' + band: energy for band in ('punta', 'llano', 'valle')}}
     expected = {('potencia','punta','1'), ('potencia','valle','2'),
                 ('energia','punta','1'), ('energia','llano','2'), ('energia','valle','3')}
     if len(matches) != 5 or {m.groups() for m in matches} != expected:

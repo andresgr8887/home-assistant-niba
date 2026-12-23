@@ -58,12 +58,22 @@ def parse_text(text: str, bill: dict) -> dict:
     days = D((end - start).days + 1)
     tariff = {"inicio_factura": start.isoformat(), "fin_factura": end.isoformat()}
     consumption, energy, power = {}, D(0), D(0)
-    for band in BANDS:
-        kwh, price, amount = line(r"energia activa " + band + r"\s+" + NUM + r"\s*kwh\s+" + NUM + r"\s*€/kwh\s+" + NUM + r"\s*€")
+    flat = bool(re.search(r"\benergia activa\s+\d", text))
+    if flat and re.search(r"energia activa (punta|llano|valle)", text):
+        raise InvoiceError("formato_factura_no_compatible")
+    for band in (("unica",) if flat else BANDS):
+        label = "energia activa" if flat else "energia activa " + band
+        kwh, price, amount = line(label + r"\s+" + NUM + r"\s*kwh\s+" + NUM + r"\s*€/kwh\s+" + NUM + r"\s*€")
         if abs(money(kwh * price) - amount) > D("0.01"):
             raise InvoiceError("importe_energia_no_cuadra")
-        tariff["energia_" + band] = str(price)
-        consumption[band] = kwh
+        if flat:
+            tariff["precio_unico"] = True
+            tariff.update({"energia_" + b: str(price) for b in BANDS})
+            consumption = dict.fromkeys(BANDS, D(0))
+            consumption["punta"] = kwh
+        else:
+            tariff["energia_" + band] = str(price)
+            consumption[band] = kwh
         energy += amount
     for band in ("punta", "valle"):
         kw, n, price, amount = line(r"importe potencia " + band + r"\s+" + NUM + r"\s*kw\s*-\s*" + NUM + r"\s*dias\s+" + NUM + r"\s*€/kw\s*dia\s+" + NUM + r"\s*€")
@@ -107,6 +117,9 @@ def parse_text(text: str, bill: dict) -> dict:
         "base_amount": vat_base, "total_amount": D(str(check["total_eur"])) - wallet,
     }
     for key, value in expected.items():
+        if (flat and key == "self_consumption_discount" and bill.get(key) is None
+                and tariff["excedentes"] is None):
+            continue
         actual = numeric(bill.get(key))
         if actual is None or abs(D(str(actual)) - value) > D("0.02"):
             raise InvoiceError("factura_api_pdf_no_coinciden")
@@ -134,7 +147,11 @@ def parse_pdf(content: bytes, bill: dict) -> dict:
 
 
 def calculate(kwh, exports, days, tariff):
-    energy = sum((money(decimal(kwh[b]) * D(tariff["energia_" + b])) for b in BANDS), D(0))
+    if tariff.get("precio_unico"):
+        # A single invoice line is rounded once, across all measured periods.
+        energy = money(sum(decimal(kwh[b]) for b in BANDS) * D(tariff["energia_punta"]))
+    else:
+        energy = sum((money(decimal(kwh[b]) * D(tariff["energia_" + b])) for b in BANDS), D(0))
     power = sum((money(D(tariff["kw_" + b]) * D(tariff["potencia_" + b]) * days) for b in ("punta", "valle")), D(0))
     credit = min(energy, money(decimal(exports) * D(tariff["excedentes"] or "0")))
     rental = money(D(tariff["alquiler"]) * days)
